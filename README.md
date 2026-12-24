@@ -1,5 +1,9 @@
 # Terminal-Notepad-Dos
-Terminal-Notepad-DOS is a text editor inspired by Windows Notepad, built entirely from scratch in C++, compiled with Borland Turbo C and DJGPP, and with the help of Google Gemini for classic MS-DOS environments. It brings a modern, Windows-like GUI experience into a pure text-mode terminal. Yes, I know that the whole program is made with the help of AI. Because I'm not good at coding at this level, I only know how to design the user interface, and I love a DOS and retro-futuristic aesthetic.
+Terminal-Notepad-DOS is a text editor inspired by Windows Notepad, built entirely from scratch in C++, compiled with Borland Turbo C and DJGPP, and with the help of Google Gemini for classic MS-DOS environments. It brings a modern, Windows-like GUI experience into a pure text-mode terminal, and since version 3.0 into graphics modes too. Yes, I know that the whole program is made with the help of AI. Because I'm not good at coding at this level, I only know how to design the user interface, and I love a DOS and retro-futuristic aesthetic.
+
+For version 3.0, Claude helped me find bugs and add new features.
+
+**Download:** [the latest version](https://github.com/rajeevt2001/Terminal-Notepad-Dos/releases/latest). Unzip it and start `NOTEPAD.EXE`. It picks the 16-bit engine (8086 to 286) or the 32-bit engine (386 and newer) by itself.
 
 Designed mainly for mouse-based usage, but keyboard navigation is completely supported.
 
@@ -43,7 +47,13 @@ Graphics mode on CGA (640x200)
 
 Core Engine & Architecture:
 
- - Direct VRAM Rendering: Bypasses standard printf I/O to write directly to VGA memory (0xB800), resulting in instant, flicker-free screen updates.
+ - Direct VRAM Rendering: Bypasses standard printf I/O to write directly to video memory (0xB800, or 0xB000 on monochrome cards), resulting in instant, flicker-free screen updates.
+
+ - Graphics Mode Rendering: In CGA, EGA, VGA and VESA graphics modes the same screen is drawn as pixels with the PC's own font. Only the characters that changed are drawn again.
+
+ - Two Engines in One File: NOTEPAD.EXE contains a 16-bit and a 32-bit engine and starts the right one for the processor.
+
+ - Large Files: Disk Streaming mode (Settings, Other) reads only the needed parts of a file into memory.
 
  - Low-Level Hardware Polling: Uses BIOS memory peeking to track Shift, Alt, and Ctrl modifier keys in real-time without blocking the main program loop.
 
@@ -55,11 +65,13 @@ Advanced Editing Capabilities:
 
  - Dynamic Word Wrap: A highly optimised layout engine that wraps text in real-time, with a toggle to respect whole words or break mid-word.
 
+ - Safe Saving: The new file is written completely before it takes the place of the old one, so a full disk does not cost you your text.
+
  - Undo/Redo Time Machine: Features a robust state snapshot system, grouped smartly by typing bursts and manual actions.
 
  - Text Selection & Clipboard: Hold Shift with arrow keys or click-and-drag the mouse to highlight text. Includes full Cut, Copy, Paste, and Delete mechanics via an internal memory clipboard.
 
- - Decoupled Camera System: Independent horizontal and vertical scrolling allows you to view text far beyond the 80x25 screen limit.
+ - Decoupled Camera System: Independent horizontal and vertical scrolling allows you to view text far beyond the edges of the screen. Text modes from 40x25 to 132x60 are supported.
 
 Modern UI/UX in Text Mode:
 
