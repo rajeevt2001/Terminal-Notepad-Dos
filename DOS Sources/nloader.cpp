@@ -19,7 +19,20 @@ int get_cpu_type() {
     asm cmp ax, 0xF000;
     asm je is_8086;
     
+    /* A 286 in real mode always reads bits 12-14 as 0; a 386 or better lets us set them */
+    asm mov ax, 0x7000;
+    asm push ax;
+    asm popf;
+    asm pushf;
+    asm pop ax;
+    asm and ax, 0x7000;
+    asm jz is_286;
+
     asm mov bx, 386;
+    asm jmp done;
+
+is_286:
+    asm mov bx, 286;
     asm jmp done;
     
 is_8086:
@@ -99,7 +112,8 @@ int main(int argc, char* argv[]) {
     fclose(f);
 
     /* Hand control over to the extracted editor */
-    spawnl(P_WAIT, temp_name, temp_name, argv[1], NULL);
+    argv[0] = temp_name;
+    spawnv(P_WAIT, temp_name, argv); /* all arguments, so /G and a file name work together */
 
     /* Clean up the tracks when the user exits the editor! */
     remove(temp_name);

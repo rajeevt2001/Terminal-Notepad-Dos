@@ -106,8 +106,27 @@ char show_context_menu = 0;
 int ctx_x = 0, ctx_y = 0;
 
 char show_exit_dialog = 0;
-char exit_after_save = 0;
+/* What to do once the Unsaved Changes question is answered */
+#define AFTER_EXIT 1
+#define AFTER_NEW  2
+#define AFTER_OPEN 3
+int unsaved_action = AFTER_EXIT;
+int pending_after_save = 0;     /* AFTER_* to run once the Save dialog succeeds, 0 = none */
+char skip_dirty_check = 0;
+char current_full_path[256] = "";  /* Where the open document lives; Save always writes here */
+char stream_source_path[256] = ""; /* The file the disk stream reads from */
+char overwrite_ok_path[256] = "";  /* Existing file the user was warned about */
+const char* save_error_text = "";
 char show_find_dialog = 0;
+/* Graphics mode support (GFXTEXT.H, included at the end of this file) */
+extern int gfx_kind;             /* 0 = text mode */
+int gfx_wanted = 0;              /* from the /G switch: 0 = keep the mode, -1 = best standard mode, else mode number */
+int gfx_no_high_chars = 0;       /* the font has no line-drawing characters */
+int gfx_parse_args(int argc, char* argv[]);
+void gfx_setup(void);
+void gfx_flush(void);
+void gfx_shutdown(void);
+unsigned char get_bg_color(void);
 char* find_text;
 char* replace_text;
 int find_cursor = 0;
@@ -224,6 +243,7 @@ unsigned char mouse_arrow88[8] = {
 };
 
 void load_cursor_glyph88() {
+    if (gfx_kind) return; /* text modes only */
     __dpmi_regs r;
     /* Copy our 8-byte font to the DPMI real-mode transfer buffer */
     int tb_segment = _go32_info_block.linear_address_of_transfer_buffer >> 4;
@@ -243,7 +263,7 @@ void load_cursor_glyph88() {
 /* Piece Table Engine */
 char* get_streamed_segment(int line_idx, long start_col, int max_chars); 
 void init_empty_piece_table(void);   
-void init_piece_table(const char* filepath); 
+int init_piece_table(const char* filepath); 
 void insert_into_stream(char c); 
 char get_stream_char(long global_offset);      
 void delete_from_stream(long target_global);   
@@ -257,6 +277,14 @@ void get_stream_vis_info(long target_v_line, int max_c, int* out_log_y, long* ou
 
 extern char* add_buffer; /* Tells the compiler this array exists! */
 int save_document(const char* filepath);
+int open_document(const char* filepath);
+void rebuild_stream_lines(void);
+void ask_unsaved(int action);
+void unsaved_dialog_choice(int do_save);
+int save_current_document(int action);
+void open_save_dialog(const char* status, int action);
+void delete_forward_stream(void);
+void clean_exit(void);
 void clear_entire_history(void);
 void draw_editor(void);
 void build_visual_map(void);
@@ -271,6 +299,7 @@ void load_directory(const char* path, int update_history);
 void filter_browser_files(void);
 
 void load_cursor_glyph() {
+    if (gfx_kind) return; /* text modes only */
     __dpmi_regs r;
     int tb_segment = _go32_info_block.linear_address_of_transfer_buffer >> 4;
     dosmemput(mouse_arrow, 16, _go32_info_block.linear_address_of_transfer_buffer);
@@ -297,6 +326,7 @@ int is_alt_pressed() {
 }
 
 void hide_hardware_cursor() {
+    if (gfx_kind) return; /* text modes only */
     union REGS regs;
     regs.x.ax = 0x0100; /* Set cursor shape */
     regs.x.cx = 0x2000; /* Bit 5 of CH set to 1 hides the cursor */
@@ -304,6 +334,7 @@ void hide_hardware_cursor() {
 }
 
 void show_hardware_cursor() {
+    if (gfx_kind) return; /* text modes only */
     union REGS regs;
     regs.x.ax = 0x0100; /* Set cursor shape */
     regs.x.cx = 0x0607; /* Standard underline shape */
@@ -395,10 +426,9 @@ void rebuild_stream_lines() {
                 if (ch == '\n' || line_length >= 4096) {
                     if (total_stream_lines >= stream_line_capacity) {
                         long new_cap = stream_line_capacity * 2;
-                        if (new_cap * sizeof(LineIndex) <= 64000L) {
-                            LineIndex* temp = (LineIndex*)realloc(stream_lines, (size_t)(new_cap * sizeof(LineIndex)));
-                            if (temp) { stream_line_capacity = (int)new_cap; stream_lines = temp; }
-                        }
+                        LineIndex* temp = (LineIndex*)realloc(stream_lines, (size_t)(new_cap * sizeof(LineIndex)));
+                        if (!temp) break;
+                        stream_line_capacity = (int)new_cap; stream_lines = temp;
                     }
                     stream_lines[total_stream_lines++].global_offset = global_offset;
                     line_length = 0;
@@ -415,10 +445,9 @@ void rebuild_stream_lines() {
                 if (ch == '\n' || line_length >= 4096) {
                     if (total_stream_lines >= stream_line_capacity) {
                         long new_cap = stream_line_capacity * 2;
-                        if (new_cap * sizeof(LineIndex) <= 64000L) {
-                            LineIndex* temp = (LineIndex*)realloc(stream_lines, (size_t)(new_cap * sizeof(LineIndex)));
-                            if (temp) { stream_line_capacity = (int)new_cap; stream_lines = temp; }
-                        }
+                        LineIndex* temp = (LineIndex*)realloc(stream_lines, (size_t)(new_cap * sizeof(LineIndex)));
+                        if (!temp) break;
+                        stream_line_capacity = (int)new_cap; stream_lines = temp;
                     }
                     stream_lines[total_stream_lines++].global_offset = global_offset;
                     line_length = 0;
@@ -632,7 +661,7 @@ void print_str(int r, int c, const char* str, unsigned char color) {
 }
 
 unsigned char decode_char(char ch) {
-    if (setting_ansi_mode == 0) {
+    if (setting_ansi_mode == 0 || gfx_no_high_chars) {
         switch(ch) {
             case '|': case '!': case '@': case '$': case '?': return '|';
             case '*': case '=': case '~': case '^': case '_': return '-';
@@ -765,6 +794,7 @@ void set_mouse_range(int cols, int rows) {
 }
 
 void update_mouse() {
+    gfx_flush(); /* In graphics modes: put what was drawn on the screen */
     if (!use_mouse) { 
         mouse_x = 0; mouse_y = 0; mouse_left = 0; mouse_right = 0; 
         return; 
@@ -1046,6 +1076,7 @@ void backspace() {
     if (setting_read_only) return; /* GUARD: Read-Only Mode */
     if (setting_disk_stream) {
         if (cursor_x == 0 && cursor_y == 0) return;
+        int joined_line = 0;
         long target_global = stream_lines[cursor_y].global_offset + cursor_x - 1;
         
         if (cursor_x > 0) {
@@ -1053,9 +1084,17 @@ void backspace() {
         } else {
             cursor_y--;
             cursor_x = get_stream_logical_len(cursor_y);
+            joined_line = 1;
         }
         
-        delete_from_stream(target_global);
+        {
+            char gone = get_stream_char(target_global);
+            if (joined_line && gone != '\n' && cursor_x > 0) cursor_x--; /* Artificial 4096-char break */
+            delete_from_stream(target_global);
+            /* A DOS newline is two bytes: never leave a stray \r behind */
+            if (gone == '\n' && target_global > 0 && get_stream_char(target_global - 1) == '\r')
+                delete_from_stream(target_global - 1);
+        }
         is_document_dirty = 1; needs_recalc = 1; force_cursor_snap = 1;
         return;
     }
@@ -1079,6 +1118,21 @@ void backspace() {
         total_lines--; cursor_y--; cursor_x = prev_len; is_document_dirty = 1; 
     }
     needs_recalc = 1; force_cursor_snap = 1;
+}
+
+/* The Delete key in streaming mode */
+void delete_forward_stream() {
+    long target_global, total_chars = 0;
+    char gone;
+    int p_idx;
+    if (setting_read_only) return; /* GUARD: Read-Only Mode */
+    target_global = stream_lines[cursor_y].global_offset + cursor_x;
+    for (p_idx = 0; p_idx < num_pieces; p_idx++) total_chars += piece_table[p_idx].length;
+    if (target_global >= total_chars) return;
+    gone = get_stream_char(target_global);
+    delete_from_stream(target_global);
+    if (gone == '\r' && get_stream_char(target_global) == '\n') delete_from_stream(target_global);
+    is_document_dirty = 1; needs_recalc = 1; force_cursor_snap = 1;
 }
 
 void insert_newline() {
@@ -2931,96 +2985,330 @@ void execute_find_replace(int action) {
     }
 }
 
-int save_document(const char* filepath) {
-    if (!setting_disk_stream) {
-        /* FIX: Atomic Save Protocol for Fast RAM Buffer! Protects against power loss/crashes during save. */
-        char temp_path[256];
-        int len, i;
-        FILE* f;
-        
-        strcpy(temp_path, filepath);
-        len = (int)strlen(temp_path);
-        while (len > 0 && temp_path[len-1] != '\\' && temp_path[len-1] != '/') len--;
-        temp_path[len] = '\0';
-        strcat(temp_path, "~NPTMP.TMP");
-        
-        f = fopen(temp_path, "w");
-        if (!f) return 0;
-        
-        for (i = 0; i < total_lines; i++) {
-            fputs(text_buffer[i], f);
-            fputs("\n", f);
+/* --- Safe Save Helpers --- */
+/* Builds a path to "name" in the same directory as "filepath" (so renames never cross drives) */
+void make_sibling_path(char* out, const char* filepath, const char* name) {
+    int len;
+    strcpy(out, filepath);
+    len = (int)strlen(out);
+    while (len > 0 && out[len-1] != '\\' && out[len-1] != '/' && out[len-1] != ':') len--;
+    out[len] = '\0';
+    strcat(out, name);
+}
+
+/* DJGPP's rename() goes through an odd temporary long name, which has damaged the root
+   directory with DOSLFN. Plain 8.3 paths are renamed with one direct DOS call instead. */
+int is_plain_dos_path(const char* p) {
+    int base = 0, ext = -1;
+    if (p[0] && p[1] == ':') p += 2;
+    for (; *p; p++) {
+        if (*p == '\\' || *p == '/') { base = 0; ext = -1; }
+        else if (*p == '.') { 
+            if (base == 0) return 0; /* "." and ".." parts: leave them to the library */
+            if (ext >= 0) return 0;
+            ext = 0; 
         }
-        fclose(f);
-        
-        /* The Hot-Swap */
-        remove(filepath);
-        rename(temp_path, filepath);
-        
-        is_document_dirty = 0;
-        return 1;
+        else if (*p == ' ' || strchr("+,;=[]", *p)) return 0;
+        else if (ext >= 0) { if (++ext > 3) return 0; }
+        else if (++base > 8) return 0;
+    }
+    return 1;
+}
+
+int safe_rename(const char* old_path, const char* new_path) {
+    __dpmi_regs regs;
+    if (!is_plain_dos_path(old_path) || !is_plain_dos_path(new_path)) return rename(old_path, new_path);
+    memset(&regs, 0, sizeof(regs));
+    dosmemput(old_path, strlen(old_path) + 1, __tb);
+    dosmemput(new_path, strlen(new_path) + 1, __tb + 512);
+    regs.x.ax = 0x5600;
+    regs.x.ds = regs.x.es = __tb >> 4;
+    regs.x.dx = __tb & 15;
+    regs.x.di = (__tb & 15) + 512;
+    __dpmi_int(0x21, &regs);
+    return (regs.x.flags & 1) ? -1 : 0;
+}
+
+/* Puts the finished temp file in place. The original is kept as ~NPBAK.TMP until
+   the new file is really there, and is put back if anything fails. */
+int swap_in_saved_file(const char* temp_path, const char* filepath) {
+    char bak_path[256];
+    int had_original = (access(filepath, F_OK) == 0);
+
+    make_sibling_path(bak_path, filepath, "~NPBAK.TMP");
+    if (had_original) {
+        remove(bak_path);
+        if (safe_rename(filepath, bak_path) != 0) return 0;
+    }
+    if (safe_rename(temp_path, filepath) != 0) {
+        if (had_original) safe_rename(bak_path, filepath);
+        return 0;
+    }
+    if (had_original) remove(bak_path);
+    return 1;
+}
+
+/* Copies one piece of the document to the save file. Returns 0 if any byte is missing. */
+int write_piece(Piece* p, FILE* out) {
+    long bytes = p->length;
+    if (bytes <= 0) return 1;
+
+    if (p->source == SOURCE_DISK) {
+        if (!stream_file_handle) return 0;
+        if (fseek(stream_file_handle, p->offset, SEEK_SET) != 0) return 0;
+        while (bytes > 0) {
+            int ch = fgetc(stream_file_handle);
+            if (ch == EOF) return 0;
+            if (fputc(ch, out) == EOF) return 0;
+            bytes--;
+        }
     } else {
-        /* Safe Disk Stream Save Pipeline */
-        char temp_path[256];
-        int p_idx, len;
-        FILE* temp_f;
-        
-        /* Ensure the TMP file is created in the exact same directory to prevent cross-drive rename errors */
-        strcpy(temp_path, filepath);
-        len = strlen(temp_path);
-        while (len > 0 && temp_path[len-1] != '\\' && temp_path[len-1] != '/') len--;
-        temp_path[len] = '\0';
-        strcat(temp_path, "~NPTMP.TMP");
-        
-        temp_f = fopen(temp_path, "wb");
-        if (!temp_f) return 0;
-        
-        for (p_idx = 0; p_idx < num_pieces; p_idx++) {
-            Piece* p = &piece_table[p_idx];
-            if (p->source == SOURCE_DISK && stream_file_handle) {
-                fseek(stream_file_handle, p->offset, SEEK_SET);
-                long bytes = p->length;
-                while (bytes > 0) {
-                    int ch = fgetc(stream_file_handle);
-                    if (ch == EOF) break;
-                    fputc(ch, temp_f);
-                    bytes--;
-                }
-            } else if (p->source == SOURCE_RAM) {
-                long r_idx = p->offset;
-                long bytes = p->length;
-                while (bytes > 0 && r_idx < add_buffer_size) {
-                    char ch = add_buffer[r_idx++];
-                    if (ch == '\n') fputc('\r', temp_f); /* Safely inject DOS carriage returns for freshly typed lines! */
-                    fputc(ch, temp_f);
-                    bytes--;
-                }
-            }
+        long r_idx = p->offset;
+        while (bytes > 0) {
+            char ch;
+            if (r_idx >= add_buffer_size) return 0;
+            ch = add_buffer[r_idx++];
+            if (ch == '\n') fputc('\r', out); /* Safely inject DOS carriage returns for freshly typed lines! */
+            fputc((unsigned char)ch, out);
+            if (ferror(out)) return 0;
+            bytes--;
         }
-        fclose(temp_f);
-        
-        /* The Hot-Swap */
-        if (stream_file_handle) { fclose(stream_file_handle); stream_file_handle = NULL; }
-        remove(filepath);
-        rename(temp_path, filepath);
-        
-        /* Flatten the Piece Table onto the new file so the user can seamlessly keep typing */
-        stream_file_handle = fopen(filepath, "rb");
-        if (stream_file_handle) {
-            num_pieces = 1;
-            piece_table[0].source = SOURCE_DISK;
-            piece_table[0].offset = 0;
-            fseek(stream_file_handle, 0, SEEK_END);
-            piece_table[0].length = ftell(stream_file_handle);
-            rewind(stream_file_handle);
-            add_buffer_size = 0;
+    }
+    return 1;
+}
+
+/* Returns 1 only when the whole document is safely on disk. On failure the original
+   file and the open document are left as they were, and save_error_text says why. */
+int save_document(const char* filepath) {
+    char temp_path[256];
+    FILE* f;
+    int i, ok = 1;
+
+    save_error_text = "Error: Could not save file!";
+    if (!setting_disk_stream && is_file_truncated) {
+        save_error_text = "Not saved: partly loaded! Use streaming";
+        return 0;
+    }
+    if (access(filepath, F_OK) == 0 && access(filepath, W_OK) != 0) {
+        save_error_text = "Error: File is read-only!";
+        return 0;
+    }
+
+    make_sibling_path(temp_path, filepath, "~NPTMP.TMP");
+    f = fopen(temp_path, setting_disk_stream ? "wb" : "w");
+    if (!f) return 0;
+
+    if (setting_disk_stream) {
+        for (i = 0; i < num_pieces && ok; i++) ok = write_piece(&piece_table[i], f);
+    } else {
+        for (i = 0; i < total_lines && !ferror(f); i++) {
+            fputs(text_buffer[i], f);
+            if (i < total_lines - 1) fputs("\n", f); /* The last line has no newline of its own */
         }
-        
-        clear_entire_history(); /* Snapshots point to old disk byte-offsets, so they must be wiped on save */
+    }
+    if (ferror(f)) ok = 0;
+    if (fclose(f) != 0) ok = 0; /* A full disk may only show up here */
+    if (!ok) {
+        remove(temp_path);
+        save_error_text = "Error: Not saved! Is the disk full?";
+        return 0;
+    }
+
+    if (!setting_disk_stream) {
+        if (!swap_in_saved_file(temp_path, filepath)) { remove(temp_path); return 0; }
         is_document_dirty = 0;
         return 1;
     }
+
+    {
+        int had_stream = (stream_file_handle != NULL);
+        if (had_stream) { fclose(stream_file_handle); stream_file_handle = NULL; }
+        if (!swap_in_saved_file(temp_path, filepath)) {
+            remove(temp_path);
+            if (had_stream) stream_file_handle = fopen(stream_source_path, "rb");
+            return 0;
+        }
+    }
+
+    /* Flatten the Piece Table onto the new file so the user can seamlessly keep typing */
+    stream_file_handle = fopen(filepath, "rb");
+    if (stream_file_handle) {
+        long line_len;
+        strcpy(stream_source_path, filepath);
+        num_pieces = 1;
+        piece_table[0].source = SOURCE_DISK;
+        piece_table[0].offset = 0;
+        fseek(stream_file_handle, 0, SEEK_END);
+        piece_table[0].length = ftell(stream_file_handle);
+        rewind(stream_file_handle);
+        add_buffer_size = 0;
+
+        /* Saved newlines grew from \n to \r\n, so every line offset must be measured again */
+        rebuild_stream_lines();
+        if (cursor_y >= total_stream_lines) cursor_y = total_stream_lines - 1;
+        line_len = get_stream_logical_len((int)cursor_y);
+        if (cursor_x > line_len) cursor_x = line_len;
+        has_selection = 0;
+        needs_recalc = 1;
+    }
+    clear_entire_history(); /* Snapshots point to old disk byte-offsets, so they must be wiped on save */
+    is_document_dirty = 0;
+    return 1;
 }
+
+/* --- Safe Open Helpers --- */
+/* Loads a file into the RAM buffer. Returns 0 (document untouched) if it cannot be opened. */
+int load_ram_document(const char* filepath) {
+    char line_chunk[512];
+    char* current_line;
+    int i, cur_len = 0;
+    long loaded_chars = 0;
+    FILE* f = fopen(filepath, "rb");
+    if (!f) return 0;
+
+    /* Instantly grab the true file size off the hard drive! */
+    fseek(f, 0, SEEK_END);
+    full_file_chars = ftell(f);
+    rewind(f);
+
+    for (i = 0; i < total_lines; i++) free(text_buffer[i]);
+    total_lines = 0;
+    is_file_truncated = 0;
+
+    current_line = (char*)malloc(1);
+    if (current_line) current_line[0] = '\0';
+
+    while (current_line && fgets(line_chunk, sizeof(line_chunk), f)) {
+        int chunk_len = (int)strlen(line_chunk);
+        int has_newline = (chunk_len > 0 && line_chunk[chunk_len - 1] == '\n');
+        int raw_chunk;
+        char* temp_line;
+
+        /* EXACT LIMIT ENFORCEMENT */
+        if (loaded_chars + chunk_len > 6643) {
+            chunk_len = (int)(6643 - loaded_chars);
+            line_chunk[chunk_len] = '\0';
+            is_file_truncated = 1;
+            has_newline = 0;
+        }
+        raw_chunk = chunk_len;
+
+        while (chunk_len > 0 && (line_chunk[chunk_len-1] == '\n' || line_chunk[chunk_len-1] == '\r')) {
+            line_chunk[chunk_len-1] = '\0'; chunk_len--;
+        }
+
+        temp_line = (char*)realloc(current_line, (size_t)(cur_len + chunk_len + 1));
+        if (!temp_line) break;
+        current_line = temp_line;
+        strcpy(current_line + cur_len, line_chunk);
+        cur_len += chunk_len;
+
+        if (has_newline) {
+            if (total_lines >= buffer_capacity) {
+                long new_cap = buffer_capacity * 2L;
+                char** temp_buf;
+                if (new_cap * sizeof(char*) > 64000L) break;
+                temp_buf = (char**)realloc(text_buffer, (size_t)(new_cap * sizeof(char*)));
+                if (!temp_buf) break;
+                buffer_capacity = (int)new_cap; text_buffer = temp_buf;
+            }
+            text_buffer[total_lines++] = current_line;
+            current_line = (char*)malloc(1);
+            if (current_line) current_line[0] = '\0';
+            cur_len = 0;
+        }
+        loaded_chars += raw_chunk;
+        if (is_file_truncated) break;
+    }
+    fclose(f);
+
+    /* Whatever the reason (size, memory, odd bytes): if any byte is missing, saving is blocked */
+    if (loaded_chars != full_file_chars || !current_line) is_file_truncated = 1;
+
+    /* Allocate space for both the last line AND the warning message */
+    if (total_lines + 2 > buffer_capacity) {
+        char** temp_buf = (char**)realloc(text_buffer, (size_t)((total_lines + 2) * sizeof(char*)));
+        if (temp_buf) { text_buffer = temp_buf; buffer_capacity = total_lines + 2; }
+        else {
+            while (total_lines + 2 > buffer_capacity) free(text_buffer[--total_lines]);
+            is_file_truncated = 1;
+        }
+    }
+    if (current_line) text_buffer[total_lines++] = current_line;
+
+    /* Inject the warning directly into the canvas! */
+    if (is_file_truncated) {
+        char* warning_msg = (char*)malloc(100);
+        if (warning_msg) {
+            strcpy(warning_msg, "[file not fully loaded, saving is off: use disk streaming mode to load all of it]");
+            text_buffer[total_lines++] = warning_msg;
+        }
+    }
+    return 1;
+}
+
+/* Opens a file in the current mode. On failure the current document is left alone. */
+int open_document(const char* filepath) {
+    if (setting_disk_stream) {
+        if (!init_piece_table(filepath)) return 0;
+        setting_read_only = (total_stream_lines > 6643) ? 1 : 0;
+    } else {
+        if (!load_ram_document(filepath)) return 0;
+        setting_read_only = is_file_truncated ? 1 : 0;
+    }
+    if (filepath != current_full_path) strcpy(current_full_path, filepath);
+    cursor_x = 0; cursor_y = 0; scroll_x = 0; scroll_y = 0;
+    has_selection = 0; is_dragging = 0; is_document_dirty = 0;
+    clear_entire_history();
+    needs_ui_redraw = 1; needs_recalc = 1; force_cursor_snap = 1;
+    return 1;
+}
+
+/* --- Unsaved Changes Workflow --- */
+/* Shows the Unsaved Changes dialog; "action" runs after Save or Don't Save */
+void ask_unsaved(int action) {
+    unsaved_action = action;
+    show_exit_dialog = 1; active_tab_element = 1;
+    needs_ui_redraw = 1;
+}
+
+void run_after_unsaved(int action) {
+    skip_dirty_check = 1;
+    if (action == AFTER_EXIT) clean_exit();
+    else if (action == AFTER_NEW) execute_menu_action(1, 3);
+    else if (action == AFTER_OPEN) execute_menu_action(1, 4);
+    skip_dirty_check = 0;
+}
+
+void open_save_dialog(const char* status, int action) {
+    pending_after_save = action;
+    overwrite_ok_path[0] = '\0';
+    show_exit_dialog = 0; show_save_dialog = 1; active_tab_element = 1; active_input_field = 1;
+    load_directory(current_browser_path, 1);
+    strcpy(dialog_status_msg, status);
+    needs_ui_redraw = 1;
+}
+
+/* Saves to the document's own path; if that fails, says why in the Save dialog. */
+int save_current_document(int action) {
+    if (strcmp(current_filename, "Untitled.txt") == 0) {
+        open_save_dialog("Ready to save file...", action);
+        return 0;
+    }
+    if (save_document(current_full_path)) return 1;
+    strcpy(dialog_input_text, current_filename);
+    dialog_input_cursor = (int)strlen(dialog_input_text);
+    open_save_dialog(save_error_text, action);
+    return 0;
+}
+
+void unsaved_dialog_choice(int do_save) {
+    int action = unsaved_action;
+    show_exit_dialog = 0; active_tab_element = 0; needs_ui_redraw = 1;
+    if (!do_save || save_current_document(action)) run_after_unsaved(action);
+    draw_editor();
+}
+
 
 void clean_exit() {
     int r, c;
@@ -3041,12 +3329,16 @@ void clean_exit() {
             set_char(r, c, ' ', make_color(0, 7)); 
         }
     } 
+    gfx_shutdown();
     exit(0);
 }
 
 void execute_menu_action(int menu_id, int action_y) {
     if (menu_id == 1) {
-        if (action_y == 3) { 
+        if (is_document_dirty && !skip_dirty_check && (action_y == 3 || action_y == 4)) {
+            ask_unsaved(action_y == 3 ? AFTER_NEW : AFTER_OPEN);
+        }
+        else if (action_y == 3) { 
             if (setting_disk_stream) {
                 init_empty_piece_table();
             } else {
@@ -3066,23 +3358,12 @@ void execute_menu_action(int menu_id, int action_y) {
             load_directory(current_browser_path, 1); 
         }
         else if (action_y == 5) { 
-            if (strcmp(current_filename, "Untitled.txt") == 0) { 
-                show_save_dialog = 1; active_tab_element = 1; active_input_field = 1;
-                strcpy(dialog_status_msg, "Ready to save file..."); 
-                load_directory(current_browser_path, 1); 
-            } else { 
-                char filepath[256]; 
-                strcpy(filepath, current_browser_path); 
-                strcat(filepath, current_filename); 
-                save_document(filepath); 
-            } 
+            save_current_document(0);
         }
         else if (action_y == 6) { 
-            show_save_dialog = 1; active_tab_element = 1; active_input_field = 1;
             strcpy(dialog_input_text, current_filename); 
             dialog_input_cursor = (int)strlen(dialog_input_text); 
-            strcpy(dialog_status_msg, "Ready to save file..."); 
-            load_directory(current_browser_path, 1); 
+            open_save_dialog("Ready to save file...", 0);
         }
         else if (action_y == 8) {
             if (setting_read_only) return;
@@ -3110,7 +3391,7 @@ void execute_menu_action(int menu_id, int action_y) {
         } 
         else if (action_y == 12) { 
             if (is_document_dirty) { 
-                show_exit_dialog = 1; active_tab_element = 1; 
+                ask_unsaved(AFTER_EXIT); 
             } 
             else clean_exit(); 
         }
@@ -3153,132 +3434,48 @@ void execute_menu_action(int menu_id, int action_y) {
 
 void handle_file_ok_click() {
     char filepath[256]; 
-    FILE* f; 
+
+    if (dialog_input_text[0] == '\0' || strlen(current_browser_path) + strlen(dialog_input_text) > 240) {
+        strcpy(dialog_status_msg, "Error: Bad file name!");
+        needs_ui_redraw = 1; draw_editor();
+        return;
+    }
     strcpy(filepath, current_browser_path); 
     strcat(filepath, dialog_input_text);
-    
+
     if (show_save_dialog) {
+        /* Never replace an existing file without a second Ok for that same file */
+        if (access(filepath, F_OK) == 0 && stricmp(overwrite_ok_path, filepath) != 0) {
+            strcpy(overwrite_ok_path, filepath);
+            strcpy(dialog_status_msg, SCREEN_COLS < 80 ? "Exists! Ok=overwrite it" : "File exists! Press Ok again to overwrite");
+            needs_ui_redraw = 1; draw_editor();
+            return;
+        }
         if (save_document(filepath)) { 
+            int action = pending_after_save;
+            pending_after_save = 0;
+            overwrite_ok_path[0] = '\0';
             strcpy(current_filename, dialog_input_text); 
+            strcpy(current_full_path, filepath);
             show_open_dialog = 0; 
             show_save_dialog = 0; 
             active_tab_element = 0;
+            active_input_field = 0;
             needs_ui_redraw = 1; 
+            if (action) run_after_unsaved(action);
             draw_editor(); 
         } else { 
-            strcpy(dialog_status_msg, "Error: Could not save file!"); 
-            draw_editor(); 
+            strcpy(dialog_status_msg, save_error_text); 
+            needs_ui_redraw = 1; draw_editor(); 
         }
     } else if (show_open_dialog) {
-        if (setting_disk_stream) {
-            /* NEW ENGINE: Route straight to the Piece Table! */
-            init_piece_table(filepath);
-            if (stream_file_handle) {
-                strcpy(current_filename, dialog_input_text); 
-                is_document_dirty = 0; 
-                show_open_dialog = 0; show_save_dialog = 0; 
-                active_tab_element = 0;
-                setting_read_only = (total_stream_lines > 6643) ? 1 : 0;
-                clear_entire_history();
-                needs_ui_redraw = 1; needs_recalc = 1; force_cursor_snap = 1; 
-                draw_editor();
-            } else {
-                strcpy(dialog_status_msg, "Error: Stream Failed!"); 
-                draw_editor();
-            }
+        if (open_document(filepath)) {
+            strcpy(current_filename, dialog_input_text); 
+            show_open_dialog = 0; show_save_dialog = 0; active_tab_element = 0;
+            draw_editor();
         } else {
-            /* OLD ENGINE: Fast RAM Buffer */
-            f = fopen(filepath, "rb");
-            if (f) {
-                /* Instantly grab the true file size off the hard drive! */
-                fseek(f, 0, SEEK_END);
-                full_file_chars = ftell(f);
-                rewind(f);
-                
-                char line_chunk[512]; 
-                int i; 
-                for(i = 0; i < total_lines; i++) free(text_buffer[i]);
-                total_lines = 0;
-                
-                char* current_line = (char*)malloc(1); 
-                current_line[0] = '\0'; 
-                int cur_len = 0;
-                long loaded_chars = 0;
-                is_file_truncated = 0;
-                
-                while (fgets(line_chunk, sizeof(line_chunk), f)) {
-                    int chunk_len = (int)strlen(line_chunk); 
-                    int has_newline = 0;
-                    
-                    if (chunk_len > 0 && line_chunk[chunk_len - 1] == '\n') has_newline = 1;
-                    
-                    /* EXACT LIMIT ENFORCEMENT */
-                    if (loaded_chars + chunk_len > 6643) {
-                        chunk_len = 6643 - loaded_chars;
-                        line_chunk[chunk_len] = '\0';
-                        is_file_truncated = 1;
-                        has_newline = 0; 
-                    }
-                    int raw_chunk = chunk_len;
-                    
-                    while (chunk_len > 0 && (line_chunk[chunk_len-1] == '\n' || line_chunk[chunk_len-1] == '\r')) { 
-                        line_chunk[chunk_len-1] = '\0'; chunk_len--; 
-                    }
-                    
-                    if (cur_len + chunk_len > 32000) has_newline = 1;
-                    
-                    char* temp_line = (char*)realloc(current_line, (size_t)(cur_len + chunk_len + 1)); 
-                    if (!temp_line) { strcpy(dialog_status_msg, "Out Of Memory! File truncated."); break; }
-                    current_line = temp_line;
-                    
-                    strcpy(current_line + cur_len, line_chunk); 
-                    cur_len += chunk_len;
-                    loaded_chars += raw_chunk;
-                    
-                    if (has_newline) { 
-                        if (total_lines >= buffer_capacity) { 
-                            long new_cap = buffer_capacity * 2;
-                            if (new_cap * sizeof(char*) > 64000L) { strcpy(dialog_status_msg, "64KB Limit! File truncated."); break; }
-                            char** temp_buf = (char**)realloc(text_buffer, (size_t)(new_cap * sizeof(char*))); 
-                            if (!temp_buf) { strcpy(dialog_status_msg, "Out Of Memory!"); break; }
-                            buffer_capacity = (int)new_cap; text_buffer = temp_buf;
-                        } 
-                        text_buffer[total_lines++] = current_line; 
-                        current_line = (char*)malloc(1); 
-                        if (!current_line) { strcpy(dialog_status_msg, "Out Of Memory!"); break; }
-                        current_line[0] = '\0'; cur_len = 0; 
-                    }
-                    if (is_file_truncated) break;
-                }
-                /* Allocate space for both the last line AND the warning message */
-                if (total_lines >= buffer_capacity) { 
-                    char** temp_buf = (char**)realloc(text_buffer, (total_lines + 2) * sizeof(char*)); 
-                    if (temp_buf) text_buffer = temp_buf;
-                } 
-                if (current_line) text_buffer[total_lines++] = current_line;
-                
-                /* Inject the warning directly into the canvas! */
-                if (is_file_truncated) {
-                    char* warning_msg = (char*)malloc(100);
-                    strcpy(warning_msg, "[file greater than 6643 characters use disk streaming mode to load all of it]");
-                    text_buffer[total_lines++] = warning_msg;
-                }
-                
-                fclose(f); 
-                strcpy(current_filename, dialog_input_text); 
-                is_document_dirty = 0; cursor_x = 0; cursor_y = 0; scroll_y = 0; scroll_x = 0; 
-                
-                /* Always close the dialog cleanly */
-                show_open_dialog = 0; show_save_dialog = 0; active_tab_element = 0;
-                
-                setting_read_only = 0; /* RAM mode always starts fully editable */
-                clear_entire_history();
-                needs_ui_redraw = 1; needs_recalc = 1; force_cursor_snap = 1; 
-                draw_editor();
-            } else { 
-                strcpy(dialog_status_msg, "Error: File not found!"); 
-                draw_editor(); 
-            }
+            strcpy(dialog_status_msg, "Error: Could not open file!"); 
+            needs_ui_redraw = 1; draw_editor();
         }
     }
 }
@@ -3327,6 +3524,8 @@ void detect_screen() {
     /* Use _farpeekb to read a single byte from BIOS address 0x484 */
     SCREEN_ROWS = _farpeekb(_dos_ds, 0x484) + 1;
     if(SCREEN_ROWS < 10) SCREEN_ROWS = 25;
+
+    gfx_setup();
 }
 
 
@@ -3375,6 +3574,37 @@ void draw_settings_element(int id, int is_hover) {
         if (id == 200) { sprintf(buf, "(%c) Fast RAM Buffer", setting_disk_stream == 0 ? rb : ' '); print_str(9, 4, buf, c_col); }
         else if (id == 201) { sprintf(buf, "(%c) Disk Streaming", setting_disk_stream == 1 ? rb : ' '); print_str(10, 4, buf, c_col); }
     }
+}
+
+/* Changes RAM/Streaming mode. The open file is loaded again in the new mode, because
+   each mode has its own copy of the text and must never save the other's. */
+void switch_storage_mode(int mode) {
+    const char* notice = "";
+    if (setting_disk_stream == mode) return;
+
+    if (is_document_dirty) {
+        notice = "Save your changes first";
+    } else if (strcmp(current_filename, "Untitled.txt") == 0) {
+        setting_disk_stream = mode;
+        if (mode) init_empty_piece_table();
+        else {
+            int i;
+            for (i = 1; i < total_lines; i++) free(text_buffer[i]);
+            total_lines = 1; text_buffer[0][0] = '\0';
+        }
+        cursor_x = 0; cursor_y = 0; scroll_x = 0; scroll_y = 0;
+        current_chunk_start_log = 0; is_file_truncated = 0; setting_read_only = 0;
+        has_selection = 0; needs_recalc = 1; force_cursor_snap = 1;
+        clear_entire_history();
+    } else {
+        setting_disk_stream = mode;
+        if (!open_document(current_full_path)) {
+            setting_disk_stream = !mode;
+            notice = "Could not reopen the file";
+        }
+    }
+    draw_settings();
+    print_str(12, 4, notice, get_cr_color());
 }
 
 void handle_settings_input(int is_click) {
@@ -3486,13 +3716,10 @@ void handle_settings_input(int is_click) {
         
         if (current_settings_tab == 2) {
             if (mouse_y == 9 && mouse_x >= 4 && mouse_x <= 26 && setting_disk_stream != 0) { 
-                setting_disk_stream = 0; 
-                draw_settings(); 
+                switch_storage_mode(0); 
             }
             if (mouse_y == 10 && mouse_x >= 4 && mouse_x <= 26 && setting_disk_stream != 1) { 
-                setting_disk_stream = 1; 
-                if (stream_lines == NULL) init_empty_piece_table();
-                draw_settings(); 
+                switch_storage_mode(1); 
             }
         }
 
@@ -3523,15 +3750,16 @@ void handle_settings_input(int is_click) {
 
 
 
-void init_piece_table(const char* filepath) {
+int init_piece_table(const char* filepath) {
     long current_byte = 0;
     int ch;
     
-    if (stream_file_handle) { fclose(stream_file_handle); stream_file_handle = NULL; }
-    
-    /* 1. Setup the Disk Stream */
-    stream_file_handle = fopen(filepath, "rb");
-    if (!stream_file_handle) return;
+    /* 1. Setup the Disk Stream (the current document stays open if this fails) */
+    FILE* new_handle = fopen(filepath, "rb");
+    if (!new_handle) return 0;
+    if (stream_file_handle) fclose(stream_file_handle);
+    stream_file_handle = new_handle;
+    strcpy(stream_source_path, filepath);
     
     /* 2. Setup the Add Buffer (Start with 4KB of typing space) */
     if (add_buffer) free(add_buffer);
@@ -3568,10 +3796,9 @@ void init_piece_table(const char* filepath) {
         if (ch == '\n' || line_length >= 4096) {
             if (total_stream_lines >= stream_line_capacity) {
                 long new_cap = stream_line_capacity * 2;
-                if (new_cap * sizeof(LineIndex) <= 64000L) { /* 64KB Guard */
-                    stream_lines = (LineIndex*)realloc(stream_lines, (size_t)(new_cap * sizeof(LineIndex)));
-                    stream_line_capacity = (int)new_cap;
-                }
+                LineIndex* temp = (LineIndex*)realloc(stream_lines, (size_t)(new_cap * sizeof(LineIndex)));
+                if (!temp) break; /* Out of memory: later lines are not indexed */
+                stream_line_capacity = (int)new_cap; stream_lines = temp;
             }
             stream_lines[total_stream_lines++].global_offset = current_byte;
             line_length = 0;
@@ -3583,6 +3810,7 @@ void init_piece_table(const char* filepath) {
     is_document_dirty = 0; needs_recalc = 1; force_cursor_snap = 1;
     is_file_truncated = 0;
     current_chunk_start_log = 0;
+    return 1;
 }
 
 char get_stream_char(long global_offset) {
@@ -3756,10 +3984,9 @@ void insert_into_stream(char c) {
     if (c == '\n') {
         if (total_stream_lines >= stream_line_capacity) {
             long new_l_cap = stream_line_capacity * 2;
-            if (new_l_cap * sizeof(LineIndex) <= 64000L) {
-                LineIndex* temp = (LineIndex*)realloc(stream_lines, (size_t)(new_l_cap * sizeof(LineIndex)));
-                if (temp) { stream_line_capacity = new_l_cap; stream_lines = temp; }
-            }
+            LineIndex* temp = (LineIndex*)realloc(stream_lines, (size_t)(new_l_cap * sizeof(LineIndex)));
+            if (!temp) return;
+            stream_line_capacity = new_l_cap; stream_lines = temp;
         }
         memmove(&stream_lines[cursor_y + 2], &stream_lines[cursor_y + 1], (size_t)((total_stream_lines - cursor_y - 1) * sizeof(LineIndex)));
         stream_lines[cursor_y + 1].global_offset = target_global + 1;
@@ -3923,7 +4150,7 @@ void handle_mouse_clicks(int last_mouse_left) {
         else if (mouse_x >= 8 && mouse_x <= 13) { active_menu = 2; active_menu_hover = -1; }
         else if (mouse_x >= 15 && mouse_x <= 20) { active_menu = 3; active_menu_hover = -1; }
         else if (mouse_x >= right_col - 3 && mouse_x <= right_col - 1) { 
-            if (is_document_dirty) { show_exit_dialog = 1; active_tab_element = 1; } else clean_exit(); 
+            if (is_document_dirty) { ask_unsaved(AFTER_EXIT); } else clean_exit(); 
         }
         if (active_menu > 0 || show_exit_dialog) { 
             needs_ui_redraw = 1; draw_editor(); while(mouse_left) update_mouse(); return; 
@@ -4184,6 +4411,7 @@ int main(int argc, char* argv[]) {
     undo_stack = (EditorSnapshot*)malloc(MAX_UNDO_LEVELS * sizeof(EditorSnapshot));
     redo_stack = (EditorSnapshot*)malloc(MAX_UNDO_LEVELS * sizeof(EditorSnapshot));
 
+    argc = gfx_parse_args(argc, argv);
     detect_screen();
     
     right_col = SCREEN_COLS - 1;
@@ -4214,7 +4442,7 @@ int main(int argc, char* argv[]) {
     }
 
     // --- NEW CURSOR ACTIVATION LOGIC ---
-    use_software_cursor = !(SCREEN_COLS <= 80 && SCREEN_ROWS == 25);
+    use_software_cursor = gfx_kind || !(SCREEN_COLS <= 80 && SCREEN_ROWS == 25);
     
     if (font_height <= 8) {
         load_cursor_glyph88(); 
@@ -4246,95 +4474,18 @@ int main(int argc, char* argv[]) {
             dialog_address_cursor = (int)strlen(dialog_address_text);
         }
 
-        if (setting_disk_stream) {
-            /* NEW ENGINE: Route straight to the Piece Table! */
-            init_piece_table(argv[1]);
-            if (stream_file_handle) {
-                setting_read_only = (total_stream_lines > 6643) ? 1 : 0;
-                if (global_last_slash) strcpy(current_filename, global_last_slash + 1);
-                else strcpy(current_filename, argv[1]);
-            }
-        } else {
-            /* OLD ENGINE: Fast RAM Buffer */
-            FILE* f = fopen(argv[1], "rb"); 
-            if (f) {
-                /* Instantly grab the true file size off the hard drive! */
-                fseek(f, 0, SEEK_END);
-                full_file_chars = ftell(f);
-                rewind(f);
-                
-                char line_chunk[512]; 
-                for(i = 0; i < total_lines; i++) free(text_buffer[i]);
-                total_lines = 0;
-                
-                char* current_line = (char*)malloc(1); 
-                current_line[0] = '\0'; int cur_len = 0;
-                long loaded_chars = 0;
-                is_file_truncated = 0;
-                
-                while (fgets(line_chunk, sizeof(line_chunk), f)) {
-                    int chunk_len = (int)strlen(line_chunk); int has_newline = 0;
-                    if (chunk_len > 0 && line_chunk[chunk_len - 1] == '\n') has_newline = 1;
-                    
-                    if (loaded_chars + chunk_len > 6643) {
-                        chunk_len = 6643 - loaded_chars;
-                        line_chunk[chunk_len] = '\0';
-                        is_file_truncated = 1;
-                        has_newline = 0;
-                    }
-                    int raw_chunk = chunk_len;
-                    
-                    while (chunk_len > 0 && (line_chunk[chunk_len-1] == '\n' || line_chunk[chunk_len-1] == '\r')) { 
-                        line_chunk[chunk_len-1] = '\0'; chunk_len--; 
-                    }
-                    if (cur_len + chunk_len > 32000) has_newline = 1;
-                    char* temp_line = (char*)realloc(current_line, (size_t)(cur_len + chunk_len + 1)); 
-                    if (!temp_line) break; 
-                    current_line = temp_line;
-                    strcpy(current_line + cur_len, line_chunk); cur_len += chunk_len;
-                    loaded_chars += raw_chunk;
-                    
-                    if (has_newline) { 
-                        if (total_lines >= buffer_capacity) { 
-                            long new_cap = buffer_capacity * 2;
-                            if (new_cap * sizeof(char*) > 64000L) break; 
-                            char** temp_buf = (char**)realloc(text_buffer, (size_t)(new_cap * sizeof(char*))); 
-                            if (!temp_buf) break; 
-                            buffer_capacity = (int)new_cap; text_buffer = temp_buf;
-                        } 
-                        text_buffer[total_lines++] = current_line; 
-                        current_line = (char*)malloc(1); 
-                        if (!current_line) break;
-                        current_line[0] = '\0'; cur_len = 0; 
-                    }
-                    if (is_file_truncated) break;
-                }
-                /* Allocate space for both the last line AND the warning message */
-                if (total_lines >= buffer_capacity) { 
-                    char** temp_buf = (char**)realloc(text_buffer, (total_lines + 2) * sizeof(char*)); 
-                    if (temp_buf) text_buffer = temp_buf;
-                } 
-                if (current_line) text_buffer[total_lines++] = current_line;
-                
-                /* Inject the warning directly into the canvas! */
-                if (is_file_truncated) {
-                    char* warning_msg = (char*)malloc(100);
-                    strcpy(warning_msg, "[file greater than 6643 characters use disk streaming mode to load all of it]");
-                    text_buffer[total_lines++] = warning_msg;
-                }
-                
-                fclose(f);
-                setting_read_only = 0; /* RAM mode always starts fully editable */
-                
-                char* last_slash = strrchr(argv[1], '\\');
-                if (!last_slash) last_slash = strrchr(argv[1], '/');
-                if (last_slash) strcpy(current_filename, last_slash + 1);
-                else strcpy(current_filename, argv[1]);
+        {
+            const char* name = global_last_slash ? global_last_slash + 1 : argv[1];
+            if (open_document(argv[1])) {
+                strcpy(current_filename, name);
             } else {
-                char* last_slash = strrchr(argv[1], '\\');
-                if (!last_slash) last_slash = strrchr(argv[1], '/');
-                if (last_slash) strcpy(current_filename, last_slash + 1);
-                else strcpy(current_filename, argv[1]);
+                if (setting_disk_stream) init_empty_piece_table();
+                /* A name that does not exist yet starts a new file. If it exists but
+                   cannot be read, stay Untitled so a save can never replace it. */
+                if (access(argv[1], F_OK) != 0) {
+                    strcpy(current_filename, name);
+                    strcpy(current_full_path, argv[1]);
+                }
             }
         }
     } else {
@@ -4698,19 +4849,8 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 else if (!is_extended && key == 13 && active_tab_element > 0) { /* Enter Key */
-                    if (active_tab_element == 1) { /* Save */
-                        if (strcmp(current_filename, "Untitled.txt") == 0) { 
-                            show_exit_dialog = 0; show_save_dialog = 1; active_tab_element = 1; active_input_field = 1;
-                            strcpy(dialog_status_msg, "Ready to save file..."); 
-                            load_directory(current_browser_path, 1); 
-                        } else { 
-                            char filepath[256]; 
-                            strcpy(filepath, current_browser_path); strcat(filepath, current_filename); 
-                            save_document(filepath);
-                            clean_exit();
-                        } 
-                    }
-                    else if (active_tab_element == 2) clean_exit(); /* Don't Save */
+                    if (active_tab_element == 1) unsaved_dialog_choice(1); /* Save */
+                    else if (active_tab_element == 2) unsaved_dialog_choice(0); /* Don't Save */
                     else if (active_tab_element == 3) { show_exit_dialog = 0; active_tab_element = 0; needs_ui_redraw = 1; draw_editor(); } /* Cancel */
                 }
                 continue; 
@@ -4966,7 +5106,7 @@ int main(int argc, char* argv[]) {
                     scroll_x += 15; 
                     if (cursor_x < scroll_x) cursor_x = scroll_x; 
                     force_cursor_snap = 1; 
-                } else if (key == 83) { /* Delete Key */
+                } else if (key == 83 && !setting_read_only) { /* Delete Key */
                     if (has_selection) {
                         save_state(); last_was_typing = 0;
                         delete_selection();
@@ -4974,14 +5114,7 @@ int main(int argc, char* argv[]) {
                         save_state(); last_was_typing = 0;
                         
                         if (setting_disk_stream) {
-                            long target_global = stream_lines[cursor_y].global_offset + cursor_x;
-                            long total_chars = 0;
-                            int p_idx; for (p_idx = 0; p_idx < num_pieces; p_idx++) total_chars += piece_table[p_idx].length;
-                            
-                            if (target_global < total_chars) {
-                                delete_from_stream(target_global);
-                                is_document_dirty = 1; needs_recalc = 1; force_cursor_snap = 1;
-                            }
+                            delete_forward_stream();
                         } else if (cursor_x < (int)strlen(text_buffer[cursor_y])) {
                             char* line = text_buffer[cursor_y];
                             int len = (int)strlen(line);
@@ -5007,7 +5140,7 @@ int main(int argc, char* argv[]) {
                 if (cursor_x > m_len) cursor_x = m_len;
             } else {
                 if (key == 27) { 
-                    if (is_document_dirty) { show_exit_dialog = 1; active_tab_element = 1; } else running = 0; 
+                    if (is_document_dirty) { ask_unsaved(AFTER_EXIT); } else running = 0; 
                 } else if (key == 13) { 
                     save_state(); last_was_typing = 0;
                     if (has_selection) delete_selection(); 
@@ -5184,20 +5317,8 @@ int main(int argc, char* argv[]) {
                 int s3 = is_40 ? 28 : 32; int e3 = is_40 ? 35 : 39;
 
                 if (mouse_y == start_y + 7) { 
-                    if (mouse_x >= start_x + s1 && mouse_x <= start_x + e1) { /* Save */
-                        if (strcmp(current_filename, "Untitled.txt") == 0) { 
-                            show_exit_dialog = 0; show_save_dialog = 1; active_tab_element = 1; active_input_field = 1;
-                            strcpy(dialog_status_msg, "Ready to save file..."); 
-                            load_directory(current_browser_path, 1);
-                            needs_ui_redraw = 1; draw_editor();
-                        } else { 
-                            char filepath[256]; 
-                            strcpy(filepath, current_browser_path); strcat(filepath, current_filename); 
-                            save_document(filepath);
-                            clean_exit();
-                        } 
-                    } 
-                    else if (mouse_x >= start_x + s2 && mouse_x <= start_x + e2) clean_exit(); /* Don't Save */
+                    if (mouse_x >= start_x + s1 && mouse_x <= start_x + e1) unsaved_dialog_choice(1); /* Save */
+                    else if (mouse_x >= start_x + s2 && mouse_x <= start_x + e2) unsaved_dialog_choice(0); /* Don't Save */
                     else if (mouse_x >= start_x + s3 && mouse_x <= start_x + e3) { show_exit_dialog = 0; needs_ui_redraw = 1; draw_editor(); } /* Cancel */
                 }
                 while(mouse_left) update_mouse(); continue;
@@ -5210,23 +5331,10 @@ int main(int argc, char* argv[]) {
         last_mouse_left = mouse_left;
         last_mouse_right = mouse_right;
     }
-    
-    save_config();
-    clear_entire_history();
-    for (r = 0; r < total_lines; r++) free(text_buffer[r]);
-    free(text_buffer);
-    free(vis_map);
-    if (internal_clipboard) free(internal_clipboard);
 
-    hide_mouse();
-    show_hardware_cursor();
-    
-    /* Cleanly restore DOS screen before quitting! */
-    for (r = 0; r < SCREEN_ROWS; r++) { 
-        for (c = 0; c < SCREEN_COLS; c++) {
-            set_char(r, c, ' ', make_color(0, 7)); 
-        }
-    }
-    
+    /* Restored after data recovery: normal exit once the main loop ends */
+    clean_exit();
     return 0;
 }
+
+#include "GFXTEXT.H"

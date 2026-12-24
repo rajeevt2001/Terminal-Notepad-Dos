@@ -15,6 +15,30 @@ Menus preview
 
 ![Menus](Screenshots/Screenshot2026-03-04115805.png) ![Menus](Screenshots/Screenshot2026-03-04115808.png) ![Menus](Screenshots/Screenshot2026-03-04115811.png)
 
+# What's new in version 3.0
+
+ - Graphics modes: Notepad now also runs where only graphics modes are available, from CGA to VESA. It draws the text with the PC's own font.
+
+ - Start switches: `NOTEPAD /G` starts in the best standard graphics mode, `NOTEPAD /G:101` in one particular mode, `NOTEPAD BOOK.TXT` opens a file. They can be combined.
+
+ - Safer saving: the original file is kept until the new one is completely on the disk. A full disk or a read-only file gives a clear message instead of a damaged file.
+
+ - Partly loaded files can no longer be saved over the complete original.
+
+ - New, Open and Exit ask about unsaved changes first, and Save As asks before it replaces an existing file.
+
+ - 286 computers now get the 16-bit engine. The launcher used to take them for a 386.
+
+The philosophy: no PC is obsolete as long as you can read books on it.
+
+Graphics mode on VGA
+
+![Notepad in a VGA graphics mode](Screenshots/NotepadV3-graphics-VGA.png)
+
+Graphics mode on CGA (640x200)
+
+![Notepad in a CGA graphics mode](Screenshots/NotepadV3-graphics-CGA.png)
+
 # Features of the application:
 
 Core Engine & Architecture:
@@ -87,9 +111,21 @@ Other settings
    
  - RAM: 1 MB
 
- - Video: VGA or MDA (Monochrome Display Adapter)
+ - Video: CGA, EGA, VGA or MDA (Monochrome Display Adapter), in a text mode or a graphics mode
    
  - Input: Standard Keyboard [Mouse is required for changing settings, otherwise, use config.txt to edit settings]
 
 # Tested on
 DOS version 7.10 on DOSBox-X, from 1 MB to 16 MB RAM
+
+Version 3.0: DOSBox-X only, set up as an 8086 with CGA, a 286 and a 486 with VGA and VESA modes. It has not been tested on real hardware yet.
+
+# Building from the source
+
+The sources are in `DOS Sources`. `GFXTEXT.H` is the graphics part of both engines.
+
+ - NOTE16.EXE: Turbo C++ 3.0, `tcc -ml NOTE16.CPP`
+
+ - NOTE32.EXE: DJGPP, `gcc -O2 -std=gnu++98 -nostdinc++ -fno-exceptions -fno-rtti -s -o NOTE32.EXE NOTE32.CPP`
+
+ - NLOADER.EXE and BINDER.EXE: Turbo C++ 3.0, `tcc NLOADER.CPP` and `tcc BINDER.CPP`. BINDER puts the loader and both engines together into NOTEPAD.EXE.
